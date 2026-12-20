@@ -19,6 +19,40 @@ use tokio::process::{Child, Command};
 
 const ERR_FILE: &str = "/tmp/zvukd-player.err";
 
+/// Дочитывает хвост mediad.log с прошлой позиции и возвращает последний url из строки
+/// `audio play` (непустой: у воспроизведения уже скачанного файла строка с url= пустая).
+/// Ротацию лога распознаём по уменьшению размера и читаем файл с начала.
+fn read_new_media_url(pos: &mut u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const ML: &str = "/data/quasar/daemons_logs/mediad.log";
+    let mut f = std::fs::File::open(ML).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < *pos {
+        *pos = 0;
+    }
+    if len == *pos {
+        return None;
+    }
+    f.seek(SeekFrom::Start(*pos)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    *pos = len;
+    let text = String::from_utf8_lossy(&buf);
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        if !line.contains("audio_client.cpp:472") {
+            continue;
+        }
+        if let Some(i) = line.find("url=") {
+            let url = line[i + 4..].split(',').next().unwrap_or("").trim();
+            if !url.is_empty() {
+                found = Some(url.to_string());
+            }
+        }
+    }
+    found
+}
+
 pub struct Player {
     decoder: Option<Child>,
     output: Option<Child>,
@@ -46,6 +80,9 @@ pub struct Player {
     /// Что станция считает играющим (её поле title). Нужно, чтобы заметить подмену:
     /// Алиса на «продолжи» включает свой поток, и он затирает наш файл.
     station_title: Arc<std::sync::Mutex<String>>,
+    /// Последний непустой url, который станция брала в `audio play` (из mediad.log).
+    /// Наш поток — `http://127.0.0.1:8765/...`; её «Моя волна» — `strm.yandex.net`.
+    media_url: Arc<std::sync::Mutex<String>>,
     /// Длительность трека, которую показывает станция: по ней видно подмену надёжнее,
     /// чем по названию (у её потока название часто пустое, а длительность другая).
     station_duration: Arc<std::sync::Mutex<f64>>,
@@ -188,6 +225,7 @@ impl Player {
             start_epoch: Arc::new(AtomicU64::new(0)),
             frozen_ms: Arc::new(AtomicU64::new(0)),
             station_title: Arc::new(std::sync::Mutex::new(String::new())),
+            media_url: Arc::new(std::sync::Mutex::new(String::new())),
             station_duration: Arc::new(std::sync::Mutex::new(0.0)),
             station_progress: Arc::new(std::sync::Mutex::new(0.0)),
             led_on: Arc::new(AtomicBool::new(false)),
@@ -256,35 +294,14 @@ impl Player {
         )
     }
 
-    /// Играет ли станция наш раздатчик прямо сейчас: пока она проигрывает наш поток,
-    /// держит ESTABLISHED-соединение на его порт (проверено: наш трек — 1 соединение,
-    /// её «Моя волна» — 0). Это надёжнее названий: у её эфира и название пустое, и позиция врёт.
+    /// Играет ли станция наш раздатчик. Смотрим, какой адрес она последней ставила в `audio play`:
+    /// наш — `127.0.0.1:8765`, её волна — `*.strm.yandex.net`. Проверку по TCP-соединению
+    /// использовать нельзя: станция скачивает файл за секунды и соединение рвётся, хотя трек играет.
     fn station_plays_ours(&self) -> bool {
-        use std::io::Read;
-        const PORT_HEX: &str = "223D"; // 8765
-        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let mut s = String::new();
-            if std::fs::File::open(path)
-                .and_then(|mut f| f.read_to_string(&mut s))
-                .is_err()
-            {
-                continue;
-            }
-            for line in s.lines().skip(1) {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() < 4 {
-                    continue;
-                }
-                // $4 — состояние TCP: 01 = ESTABLISHED; локальный порт — хвост $2 после ':'
-                if f[3] != "01" {
-                    continue;
-                }
-                if f[1].rsplit(':').next() == Some(PORT_HEX) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.media_url
+            .lock()
+            .map(|u| u.contains(":8765/"))
+            .unwrap_or(false)
     }
 
     /// Играем ли МЫ, а не её собственный поток. Нужно, чтобы её музыка не считалась
@@ -532,11 +549,19 @@ impl Player {
         let sprog = self.station_progress.clone();
         let astate = self.alice_state.clone();
         let splay = self.station_playing.clone();
+        let media_url = self.media_url.clone();
         tokio::spawn(async move {
             let mut last_served = 0u64;
             let mut silent_ticks = 0u32;
+            let mut med_pos = 0u64;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                // Какой адрес станция последней брала в audio play (наш :8765 или её стрим).
+                if let Some(u) = read_new_media_url(&mut med_pos) {
+                    if let Ok(mut g) = media_url.lock() {
+                        *g = u;
+                    }
+                }
                 let served = srcw.served();
                 if served > last_served {
                     last_served = served;

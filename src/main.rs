@@ -570,16 +570,13 @@ impl Core {
             "play-artist" if !rest.is_empty() => self.play_artist(rest).await,
             "play-artist" => Err(anyhow!("нужен id: play-artist <id исполнителя>")),
             "pause" => {
-                // Её музыка играет — наша пауза остановила бы её же (команда уходит станции).
-                if self.player.current.is_some() && !self.player.paused && !self.player.is_ours() {
-                    Ok("играет её музыка — не вмешиваюсь".into())
-                } else {
-                    let r = self.player.pause().map(|_| "Пауза".to_string()).map_err(Into::into);
-                    if r.is_ok() {
-                        led("stop");
-                    }
-                    r
+                // Кнопка панели/пульта — её команда выполняется всегда; от вмешательства в чужой
+                // трек защищает голосовой слушатель (он спрашивает «ours» перед next/pause).
+                let r = self.player.pause().map(|_| "Пауза".to_string()).map_err(Into::into);
+                if r.is_ok() {
+                    led("stop");
                 }
+                r
             }
             "resume" => {
                 let r = self.player.resume().map(|_| "Продолжаю".to_string()).map_err(Into::into);
@@ -689,13 +686,14 @@ impl Core {
             }
             "queue-del" => Err(anyhow!("нужен номер: queue-del <номер>")),
             "next" => {
-                // Играет её собственный трек — не переключаем и не забираем звук.
-                if self.player.current.is_some() && !self.player.paused && !self.player.is_ours() {
-                    Ok("играет её музыка — не вмешиваюсь".into())
-                } else {
-                    self.last_switch = Some(std::time::Instant::now());
-                    self.advance().await
-                }
+                self.last_switch = Some(std::time::Instant::now());
+                self.advance().await
+            }
+            // Играем ли мы сами (для голосового слушателя: он не должен вмешиваться в её музыку).
+            // Пауза считается нашей: раз наш трек на паузе, значит его и надо продолжать.
+            "ours" => {
+                let mine = self.player.current.is_some() && (self.player.paused || self.player.is_ours());
+                Ok(if mine { "да".to_string() } else { "нет".to_string() })
             }
             // Вернуть наш файл на место после того, как её волна успела влезть:
             // переигрываем ТОТ ЖЕ трек с текущей секунды (не следующий).
