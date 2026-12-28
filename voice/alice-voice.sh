@@ -4,9 +4,10 @@ MAINLOG=/data/quasar/daemons_logs/maind.log
 PAT=/data/local/etc/voice-triggers.txt
 STATE=/tmp/alice-voice.last
 SPEAK_GUARD=/tmp/alice-voice.guard
-COOLDOWN=3
+COOLDOWN=4
 ZVUKD=/data/local/bin/zvukd
 ZVUKLOG=/data/local/tmp/zvukd.log
+BTAUDIO=/data/local/bin/bt-audio.sh
 MAIND=/system/vendor/quasar/maind
 export LD_LIBRARY_PATH=/system/vendor/quasar/libs:/system/vendor/quasar/lib
 
@@ -138,6 +139,38 @@ play_smart() {
   "$ZVUKD" resume >/dev/null 2>&1
 }
 
+switch_bt() {
+  alice_cancel &
+
+  WAS_PLAYING=0
+  case "$($ZVUKD status 2>/dev/null)" in
+    play\|*) WAS_PLAYING=1; "$ZVUKD" stop >/dev/null 2>&1 ;;
+  esac
+
+  case "$1" in
+    *[Вв]ыключи*|*[Оо]тключи*|*[Уу]бери*|*[Кк]олонк*)
+      echo "$(date): отключаю Bluetooth-наушники" >> "$LOG"
+      "$BTAUDIO" off >> "$LOG" 2>&1
+      sleep 4
+      alice_say "Звук на колонке"
+      ;;
+    *)
+      echo "$(date): подключаю Bluetooth-наушники" >> "$LOG"
+      if "$BTAUDIO" on >> "$LOG" 2>&1; then
+        sleep 4
+        alice_say "Переключаю на наушники"
+      else
+        sleep 4
+        alice_say "Не удалось подключить наушники"
+      fi
+      ;;
+  esac
+
+  if [ "$WAS_PLAYING" = "1" ]; then
+    "$ZVUKD" resume-last >> "$ZVUKLOG" 2>&1
+  fi
+}
+
 hook() {
   PAT_MATCH="$1"
   FULL_LINE="$2"
@@ -147,14 +180,20 @@ hook() {
   date +%s > /tmp/alice-voice.mute
 
   case "$PAT_MATCH" in
-    *ыключи*|*стоп*|*ватит*) CMD=stop ;;
-    *ауза*)                  CMD=pause ;;
-    *родолж*)                CMD=resume ;;
-    *ледующий*|*альше*)      CMD=next ;;
-    *азад*|*редыдущ*)        CMD=prev ;;
+    *наушник*|*звук\ на\ колонк*) CMD=bt ;;
+    *ыключи*|*стоп*|*ватит*)      CMD=stop ;;
+    *ауза*)                       CMD=pause ;;
+    *родолж*)                     CMD=resume ;;
+    *ледующий*|*альше*)           CMD=next ;;
+    *азад*|*редыдущ*)             CMD=prev ;;
     *оставь*|*айди*|*ыграй*|ключи) CMD=play ;;
-    *)                       CMD=flow ;;
+    *)                            CMD=flow ;;
   esac
+
+  if [ "$CMD" = "bt" ]; then
+    switch_bt "$FULL_LINE" &
+    return 0
+  fi
 
   if [ "$CMD" = "play" ]; then
     QUERY=$(printf '%s' "$FULL_LINE" | sed -r 's/^.*([Вв]ключи|[Пп]оставь|[Нн]айди|[Сс]ыграй)[[:space:]]+//' | tr -d '\r\n')
